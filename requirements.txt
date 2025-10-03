@@ -1,0 +1,6 @@
+
+
+openai
+chromadb
+
+and 20 others that i forgot lol sorry good luck haev fun

@@ -1,4 +1,4 @@
-#!/home/ashura/uno_tools/alisha_assistant/venv/bin/python3
+#!/home/ashura/uno_tools/alisha_uno/venv/bin/python3
 import os
 import argparse
 from dotenv import load_dotenv

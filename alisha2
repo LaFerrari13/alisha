@@ -1,0 +1,300 @@
+#!/home/ashura/uno_tools/alisha_2/venv/bin/python3
+"""
+alisha_rag.py
+Upgraded CLI assistant with optional local RAG (Chroma + Azure embeddings).
+
+Usage:
+  # Index a file (text or pdf) into a persistent chroma collection
+  python alisha_rag.py --rag-index README.pdf --collection docs
+
+  # Ask a question normally (no RAG)
+  python alisha_rag.py "How do I start a docker service?" 
+
+  # Ask a question using RAG (will search 'docs' collection)
+  python alisha_rag.py --rag --collection docs "How to configure Docker on Arch?"
+"""
+
+import os
+import argparse
+from dotenv import load_dotenv
+from openai import AzureOpenAI
+from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
+from pathlib import Path
+import chromadb
+from chromadb.config import Settings
+import uuid
+from typing import List, Dict
+import PyPDF2
+
+# ====== LOAD ENV ======
+script_dir = Path(__file__).resolve().parent
+load_dotenv(script_dir / ".env")
+
+endpoint = os.getenv("AZURE_OPENAI_ENDPOINT")
+api_version = os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview")
+deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-5-nano")
+subscription_key = os.getenv("AZURE_OPENAI_KEY")
+embedding_deployment = os.getenv(
+    "AZURE_EMBEDDING_DEPLOYMENT", "text-embedding-3-small")
+
+# ====== ARGPARSE ======
+parser = argparse.ArgumentParser(
+    prog="alisha2",
+    description="CLI tool to query Azure OpenAI GPT model with streaming output (+ optional RAG)"
+)
+parser.add_argument(
+    "question",
+    nargs="*",
+    help="Your question for the assistant (no quotes needed)"
+)
+parser.add_argument(
+    "--m", dest="max_tokens", type=int, default=1000,
+    help="Maximum completion tokens (default: 1000)"
+)
+parser.add_argument(
+    "--rag-index", dest="index_file", type=str, default=None,
+    help="Path to a text or PDF file to index into the vector DB"
+)
+parser.add_argument(
+    "--rag", dest="use_rag", action="store_true",
+    help="Enable RAG retrieval for this query (search the collection before answering)"
+)
+parser.add_argument(
+    "--collection", dest="collection", type=str, default="default_docs",
+    help="Chroma collection name (default: default_docs)"
+)
+parser.add_argument(
+    "--top-k", dest="top_k", type=int, default=3,
+    help="Number of retrieved chunks to include as context (default: 3)"
+)
+parser.add_argument(
+    "--persist-dir", dest="persist_dir", type=str, default=str(script_dir / ".chroma_db"),
+    help="Directory for chroma persistence (default: ./.chroma_db)"
+)
+args = parser.parse_args()
+
+question = " ".join(args.question).strip()
+
+# ====== CLIENTS ======
+client = AzureOpenAI(
+    api_version=api_version,
+    azure_endpoint=endpoint,
+    api_key=subscription_key,
+)
+
+# # Chroma client with persistence
+# chroma_client = chromadb.Client(
+#     Settings(
+#         chroma_db_impl="duckdb+parquet",
+#         persist_directory=args.persist_dir
+#     )
+# )
+
+
+# Persistent Chroma client (new API)
+chroma_client = chromadb.PersistentClient(path=args.persist_dir)
+
+
+# helper: get or create collection
+def get_collection(name: str):
+    try:
+        return chroma_client.get_collection(name)
+    except Exception:
+        return chroma_client.create_collection(name)
+
+# ====== TEXT EXTRACTION & CHUNKING ======
+
+
+def extract_text_from_pdf(path: str) -> str:
+    text_parts = []
+    with open(path, "rb") as f:
+        reader = PyPDF2.PdfReader(f)
+        for page in reader.pages:
+            page_text = page.extract_text()
+            if page_text:
+                text_parts.append(page_text)
+    return "\n".join(text_parts)
+
+
+def extract_text(path: str) -> str:
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"{path} not found")
+    if path.suffix.lower() in [".pdf"]:
+        return extract_text_from_pdf(str(path))
+    else:
+        return path.read_text(encoding="utf-8")
+
+# def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> List[str]:
+#     chunks = []
+#     start = 0
+#     length = len(text)
+#     while start < length:
+#         end = min(start + chunk_size, length)
+#         chunk = text[start:end].strip()
+#         if chunk:
+#             chunks.append(chunk)
+#         start = end - overlap
+#         if start < 0:
+#             start = 0
+#         if start >= length:
+#             break
+#     return chunks
+
+
+def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> List[str]:
+    chunks = []
+    start = 0
+    length = len(text)
+    while start < length:
+        end = min(start + chunk_size, length)
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        # advance by chunk_size - overlap, not resetting backwards
+        start += chunk_size - overlap
+    return chunks
+
+
+# ====== EMBEDDINGS (via AzureOpenAI) ======
+def embed_texts(texts: List[str]) -> List[List[float]]:
+    """
+    Uses AzureOpenAI client to generate embeddings for a list of strings.
+    Returns a list of embeddings (list of floats).
+    """
+    # The SDK typically provides client.embeddings.create(...)
+    resp = client.embeddings.create(
+        model=embedding_deployment,
+        input=texts
+    )
+    # resp.data is a list of objects with .embedding
+    embeddings = [item.embedding for item in resp.data]
+    return embeddings
+
+# ====== INDEXING ======
+
+
+def index_file_to_chroma(file_path: str, collection_name: str):
+    print(f"[RAG] Extracting text from {file_path} ...")
+    text = extract_text(file_path)
+    print(f"[RAG] Chunking text ...")
+    chunks = chunk_text(text, chunk_size=750, overlap=200)
+    print(
+        f"[RAG] {len(chunks)} chunks created. Generating embeddings (Azure) ...")
+    embeddings = embed_texts(chunks)
+    print(f"[RAG] Embeddings created. Adding to Chroma collection '{
+          collection_name}' ...")
+
+    coll = get_collection(collection_name)
+    ids = [str(uuid.uuid4()) for _ in chunks]
+    metadatas = [{"source": str(Path(file_path).name), "chunk_index": i}
+                 for i in range(len(chunks))]
+    documents = chunks
+
+    # add or upsert (Chroma API: add)
+    coll.add(
+        documents=documents,
+        embeddings=embeddings,
+        metadatas=metadatas,
+        ids=ids
+    )
+
+    # chroma_client.persist()
+    print(f"[RAG] Indexed {len(chunks)} chunks into collection '{
+          collection_name}'. Persisted to {args.persist_dir}")
+
+# ====== RETRIEVAL ======
+
+
+def retrieve_similar(query: str, collection_name: str, top_k: int = 3):
+    coll = get_collection(collection_name)
+    if coll.count() == 0:
+        return []
+    # embed the query
+    q_emb = embed_texts([query])[0]
+    results = coll.query(
+        query_embeddings=[q_emb],
+        n_results=top_k,
+        include=['documents', 'metadatas', 'distances']
+    )
+    # results is a dict-like structure: documents, metadatas, distances
+    docs = []
+    for i in range(len(results['documents'][0])):
+        docs.append({
+            "document": results['documents'][0][i],
+            "metadata": results['metadatas'][0][i],
+            "distance": results['distances'][0][i]
+        })
+    return docs
+
+# ====== RAG PREPARATION ======
+
+
+def build_rag_context(retrieved: List[Dict]) -> str:
+    """
+    Build a concise context string from retrieved chunks.
+    """
+    parts = []
+    for r in retrieved:
+        src = r["metadata"].get("source", "unknown")
+        idx = r["metadata"].get("chunk_index", "")
+        parts.append(f"[{src} - chunk {idx}]\n{r['document']}\n")
+    return "\n---\n".join(parts)
+
+# ====== STREAM REQUEST (same style as your original) ======
+
+
+def run_stream_with_context(question: str, context: str = None):
+    system_msg = "You are a concise CLI assistant on an Arch Linux system. Keep answers short."
+    messages = [{"role": "system", "content": system_msg}]
+    if context:
+        # Keep the context short: mark it as reference material the assistant may use
+        messages.append(
+            {"role": "system", "content": f"Reference material:\n{context}"})
+    messages.append({"role": "user", "content": question})
+
+    with client.chat.completions.stream(
+        model=deployment,
+        messages=messages,
+        max_completion_tokens=args.max_tokens
+    ) as stream:
+        for event in stream:
+            if event.type == "chunk" and isinstance(event.chunk, ChatCompletionChunk):
+                choice = event.chunk.choices[0]
+                if choice.delta and choice.delta.content:
+                    print(choice.delta.content, end="", flush=True)
+
+    print("\n\n--- Generation complete ---\n")
+
+
+# ====== MAIN FLOW ======
+if __name__ == "__main__":
+    # index if requested
+    if args.index_file:
+        index_file_to_chroma(args.index_file, args.collection)
+
+    if not question:
+        if not args.index_file:
+            print(
+                "No question provided. Use --rag-index to add docs or provide a question.")
+        # if we only indexed and no question, exit
+        else:
+            print("Indexing done.")
+        exit(0)
+
+    # if RAG flag provided, retrieve and include top_k
+    context_text = None
+    if args.use_rag:
+        print("[RAG] Searching for relevant chunks ...")
+        retrieved = retrieve_similar(
+            question, args.collection, top_k=args.top_k)
+        if retrieved:
+            print(f"[RAG] {len(retrieved)
+                           } chunks retrieved. Building context ...")
+            context_text = build_rag_context(retrieved)
+            print(f"\n\n Context Retrieved: {context_text} \n\n ")
+        else:
+            print("[RAG] No results found in collection.")
+
+    # stream answer (with or without context)
+    run_stream_with_context(question, context_text)
